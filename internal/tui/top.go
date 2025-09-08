@@ -4,6 +4,9 @@ import (
 	"io"
 	"limiu82214/lazyAppleMusic/internal/bridge"
 	"limiu82214/lazyAppleMusic/internal/util"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"limiu82214/lazyAppleMusic/internal/constant"
@@ -26,12 +29,16 @@ type topTui struct {
 	playingTui PlayingTui
 	tabTui     TabTui
 	helpTui    HelpTui
+
+	// extras
+	kittyEnabled bool
+	resizeSeq    int
 }
 
 func InitialTopTui(dump io.Writer) topTui {
 	globalDump = dump
 	appleMusic := bridge.NewAppleMusicBridge(dump)
-	return topTui{
+	m := topTui{
 		dump:       dump,
 		appleMusic: appleMusic,
 
@@ -44,12 +51,79 @@ func InitialTopTui(dump io.Writer) topTui {
 		}, 0),
 		helpTui: newHelpTui(dump),
 	}
+	m.kittyEnabled = detectKittyEnv()
+	m.helpTui = m.helpTui.(*helpTui).SetStatus(m.statusLine())
+	return m
 }
 
 func doTick() tea.Cmd {
 	return tea.Tick(time.Second*5, func(t time.Time) tea.Msg {
 		return constant.TickMsg(t)
 	})
+}
+
+// detectKittyEnv checks whether we should attempt Kitty graphics from the TUI POV.
+func detectKittyEnv() bool {
+	if os.Getenv("LAM_KITTY") == "1" || os.Getenv("LAM_FORCE_KITTY") == "1" {
+		return true
+	}
+	term := strings.ToLower(os.Getenv("TERM"))
+	termProgram := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	if strings.Contains(term, "xterm-kitty") {
+		return true
+	}
+	if strings.Contains(termProgram, "ghostty") || strings.Contains(termProgram, "warp") {
+		return true
+	}
+	if os.Getenv("KITTY_WINDOW_ID") != "" {
+		return true
+	}
+	return false
+}
+
+// computeAlbumSize applies env-configurable scales to determine a square image size.
+func (m topTui) computeAlbumSize() int {
+	// defaults
+	scaleH := 0.4
+	scaleW := 0.33
+	if v := strings.TrimSpace(os.Getenv("LAM_ALBUM_SCALE_H")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			scaleH = f
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("LAM_ALBUM_SCALE_W")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			scaleW = f
+		}
+	}
+	imgH := int(float64(m.height) * scaleH)
+	imgW := int(float64(m.width) * scaleW)
+	if imgW < imgH {
+		imgH = imgW
+	}
+	if imgH < 8 {
+		imgH = 8
+	}
+	return imgH
+}
+
+// statusLine builds a concise status string for the footer
+func (m topTui) statusLine() string {
+	img := m.computeAlbumSize()
+	// reflect current env scales
+	sH := strings.TrimSpace(os.Getenv("LAM_ALBUM_SCALE_H"))
+	if sH == "" {
+		sH = "0.40"
+	}
+	sW := strings.TrimSpace(os.Getenv("LAM_ALBUM_SCALE_W"))
+	if sW == "" {
+		sW = "0.33"
+	}
+	kitty := "off"
+	if m.kittyEnabled || os.Getenv("LAM_KITTY") == "1" || os.Getenv("LAM_FORCE_KITTY") == "1" {
+		kitty = "on"
+	}
+	return "kitty:" + kitty + " scale:" + sW + "x" + sH + " img:" + strconv.Itoa(img) + "x" + strconv.Itoa(img)
 }
 
 // ======= MAIN
@@ -169,18 +243,30 @@ func (m topTui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		return m, cmd
 
-	case constant.TickMsg:
-		spew.Fprintln(m.dump, "Top constant.TickMsg:", util.JsonMarshalWhatever(msg))
-		cmds := m.fetchData()
+case constant.TickMsg:
+	spew.Fprintln(m.dump, "Top constant.TickMsg:", util.JsonMarshalWhatever(msg))
+	cmds := m.fetchData()
 
-		cmds = append(cmds, doTick())
-		return m, tea.Batch(cmds...)
+	cmds = append(cmds, doTick())
+	return m, tea.Batch(cmds...)
 
-	case tea.WindowSizeMsg:
-		spew.Fprintln(m.dump, "Top WindowSizeMsg:", util.JsonMarshalWhatever(msg))
-		m.width = msg.Width
-		m.height = msg.Height
+case constant.ResizeSettled:
+	// Only act on the latest scheduled debounce
+	if msg.Seq == m.resizeSeq {
+		return m, util.ToTeaCmd(m.fetchCurrentAlbumImg)
+	}
+	return m, nil
 
+case tea.WindowSizeMsg:
+	spew.Fprintln(m.dump, "Top WindowSizeMsg:", util.JsonMarshalWhatever(msg))
+	m.width = msg.Width
+	m.height = msg.Height
+	// Update footer status with new computed image size
+	m.helpTui = m.helpTui.(*helpTui).SetStatus(m.statusLine())
+	// Debounce artwork regeneration to avoid thrashing during active resize
+	m.resizeSeq++
+	seq := m.resizeSeq
+	return m, tea.Tick(150*time.Millisecond, func(t time.Time) tea.Msg { return constant.ResizeSettled{Seq: seq} })
 	case constant.EventTrackChanged:
 		spew.Fprintln(m.dump, "Top EventTrackChanged:", util.JsonMarshalWhatever(msg))
 		cmds := m.fetchData()
@@ -284,7 +370,8 @@ func (m topTui) fetchCurrentTrack() constant.EventUpdateTrackData {
 }
 
 func (m topTui) fetchCurrentAlbumImg() constant.EventUpdateCurrentAlbumImg {
-	currentAlbumImg, err := m.appleMusic.GetCurrentAlbum(int(float64(m.height)/2.5), int(float64(m.height)/2.5))
+	img := m.computeAlbumSize()
+	currentAlbumImg, err := m.appleMusic.GetCurrentAlbum(img, img)
 	if err != nil {
 		currentAlbumImg = "Error fetching current album: " + err.Error()
 	}

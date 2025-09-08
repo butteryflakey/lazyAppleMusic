@@ -19,6 +19,7 @@ type helpTui struct {
 
 	style   lipgloss.Style
 	content string
+	status  string
 }
 
 func newHelpTui(dump io.Writer) HelpTui {
@@ -58,7 +59,11 @@ func (m *helpTui) Init() tea.Cmd {
 }
 
 func (m *helpTui) View() string {
-	return m.style.Render(m.content)
+	out := m.content
+	if m.status != "" {
+		out = out + " | " + m.status
+	}
+	return m.style.Render(out)
 }
 
 func (m *helpTui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -74,5 +79,11 @@ func (m *helpTui) Width(width int) HelpTui {
 
 func (m *helpTui) Height(height int) HelpTui {
 	m.style = m.style.Height(height)
+	return m
+}
+
+// SetStatus updates a short status segment (e.g., kitty:on scale:0.33x0.40 img:32x32)
+func (m *helpTui) SetStatus(status string) HelpTui {
+	m.status = status
 	return m
 }

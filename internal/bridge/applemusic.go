@@ -1,15 +1,18 @@
 package bridge
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"limiu82214/lazyAppleMusic/internal/constant"
 	"limiu82214/lazyAppleMusic/internal/model"
-
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BigJk/imeji"
 
@@ -89,26 +92,69 @@ func (a *appleMusicBridge) appleTrackRecordMap2Track(m map[string]string) model.
 }
 
 func (a *appleMusicBridge) GetCurrentTrack() (model.Track, error) {
-	nullTrack := model.Track{Name: "No Track Playing"}
-	script := fmt.Sprintf(`
-		tell application "%s"
-			set output to {}
-			set end of output to properties of current track
-		end tell
-		return output
-	`, a.appName)
-	cmd := exec.Command("osascript", "-e", script)
-	output, err := cmd.Output()
-	if err != nil {
-		if err.Error() == "exit status 1" { // "Apple Music is not running"
-			return nullTrack, nil
-		}
-		return nullTrack, fmt.Errorf("error getting current track: %v", err)
-	}
+    nullTrack := model.Track{Name: "No Track Playing"}
+    script := fmt.Sprintf(`tell application "%s"
+    if not (exists current track) then return "missing"
+    set t to current track
 
-	track := a.appleTrackRecordMap2Track(a.parseAppleRecord(string(output)))
+    set _name to ""
+    set _time to ""
+    set _duration to ""
+    set _playedCount to ""
+    set _favorited to ""
+    set _album to ""
+    set _albumArtist to ""
+    set _artist to ""
+    set _lyrics to ""
+    set _pid to ""
 
-	return track, nil
+    try
+        set _name to name of t
+    end try
+    try
+        set _time to time of t
+    end try
+    try
+        set _duration to (duration of t as string)
+    end try
+    try
+        set _playedCount to (played count of t as string)
+    end try
+    try
+        set _favorited to (favorited of t as string)
+    end try
+    try
+        set _album to album of t
+    end try
+    try
+        set _albumArtist to album artist of t
+    end try
+    try
+        set _artist to artist of t
+    end try
+    try
+        set _lyrics to lyrics of t
+    end try
+    try
+        set _pid to persistent ID of t
+    end try
+
+    return "name:" & _name & ", time:" & _time & ", duration:" & _duration & ", played count:" & _playedCount & ", favorited:" & _favorited & ", album:" & _album & ", album artist:" & _albumArtist & ", artist:" & _artist & ", lyrics:" & _lyrics & ", persistent ID:" & _pid
+end tell`, a.appName)
+    cmd := exec.Command("osascript", "-e", script)
+    output, err := cmd.Output()
+    if err != nil {
+        // Temporarily return the actual error for debugging
+        return nullTrack, fmt.Errorf("AppleScript error: %v", err)
+    }
+
+    out := strings.TrimSpace(string(output))
+    if out == "missing" || out == "" {
+        return nullTrack, nil
+    }
+
+    track := a.appleTrackRecordMap2Track(a.parseAppleRecord(out))
+    return track, nil
 }
 
 func (a *appleMusicBridge) PlayPause() tea.Cmd {
@@ -324,7 +370,22 @@ func (a *appleMusicBridge) FavoriteTrackByTrackId(id string) tea.Cmd {
 }
 
 func (a *appleMusicBridge) GetPlaylists() ([]string, error) {
-	cmd := exec.Command("osascript", "-e", fmt.Sprintf(`tell application "%s" to set playlistNames to name of every playlist`, a.appName))
+	// Return only user playlists and exclude the Library to avoid accidental selection
+	// of the entire library as a playlist (which can be massive).
+	script := fmt.Sprintf(`
+	tell application "%s"
+		set outNames to {}
+		repeat with p in user playlists
+			try
+				if (class of p is not library playlist) then set end of outNames to (name of p)
+			on error
+				-- ignore
+			end try
+		end repeat
+		return outNames as string
+	end tell`, a.appName)
+
+	cmd := exec.Command("osascript", "-e", script)
 	output, err := cmd.Output()
 	if err != nil {
 		a.log(fmt.Sprintf("Error getting playlists: %v", err.Error()))
@@ -332,11 +393,12 @@ func (a *appleMusicBridge) GetPlaylists() ([]string, error) {
 	}
 
 	// Convert output to string and split by comma
-	playlists := strings.Split(string(output), ", ")
+	playlists := strings.Split(strings.TrimSpace(string(output)), ", ")
 	playlistNames := []string{}
 	for _, name := range playlists {
-		if strings.TrimSpace(name) != "" {
-			playlistNames = append(playlistNames, strings.TrimSpace(name))
+		name = strings.TrimSpace(name)
+		if name != "" {
+			playlistNames = append(playlistNames, name)
 		}
 	}
 	return playlistNames, nil
@@ -344,96 +406,242 @@ func (a *appleMusicBridge) GetPlaylists() ([]string, error) {
 
 // FIXME: if is big list, it will be slow
 func (a *appleMusicBridge) GetCurrentPlaylist() (model.Playlist, error) {
-	cmd := exec.Command("osascript", "-e", fmt.Sprintf(`
-	tell application "%s"
-		set currentList to current playlist
-		set output to {}
-		repeat with t in tracks of currentList
-			set end of output to properties of t
-			set end of output to "######"
-		end repeat
-	end tell
-	return output
-	`, a.appName))
+    // Limit how many tracks we enumerate to avoid very slow AppleScript loops on large playlists.
+    // Also enforce a timeout so the call cannot block the UI/smoke test indefinitely.
+    const maxTracks = 50
 
-	// set end of output to (name of t & " - " & artist of t)
-	output, err := cmd.Output()
-	if err != nil {
-		return model.Playlist{}, fmt.Errorf("error getting current playlist: %v", err)
-	}
+    osa := fmt.Sprintf(`
+    tell application "%s"
+        try
+            set currentList to current playlist
 
-	trackStrList := strings.Split(string(output), "######")
-	if len(trackStrList) > 0 {
-		trackStrList = trackStrList[:len(trackStrList)-1] // Remove the last empty string if it exists
-	}
-	playlist := model.Playlist{}
-	for _, trackStr := range trackStrList {
-		playlist.Tracks = append(playlist.Tracks,
-			a.appleTrackRecordMap2Track(a.parseAppleRecord(trackStr)),
-		)
-	}
+            -- If current playlist is the Library, skip enumeration entirely
+            try
+                if (class of currentList is library playlist) then return ""
+            end try
 
-	return playlist, nil
+            set output to ""
+
+            set totalCount to 0
+            try
+                set totalCount to count of tracks of currentList
+            end try
+            if totalCount = 0 then return ""
+
+            set endIndex to %d
+            if totalCount < endIndex then set endIndex to totalCount
+
+            repeat with i from 1 to endIndex
+                set t to track i of currentList
+
+                set _name to ""
+                set _time to ""
+                set _duration to ""
+                set _playedCount to ""
+                set _favorited to ""
+                set _album to ""
+                set _albumArtist to ""
+                set _artist to ""
+                set _lyrics to ""
+                set _pid to ""
+
+                try
+                    set _name to name of t
+                end try
+                try
+                    set _time to time of t
+                end try
+                try
+                    set _duration to (duration of t as string)
+                end try
+                try
+                    set _playedCount to (played count of t as string)
+                end try
+                try
+                    set _favorited to (favorited of t as string)
+                end try
+                try
+                    set _album to album of t
+                end try
+                try
+                    set _albumArtist to album artist of t
+                end try
+                try
+                    set _artist to artist of t
+                end try
+                try
+                    set _lyrics to lyrics of t
+                end try
+                try
+                    set _pid to persistent ID of t
+                end try
+
+                set output to output & ("name:" & _name & ", time:" & _time & ", duration:" & _duration & ", played count:" & _playedCount & ", favorited:" & _favorited & ", album:" & _album & ", album artist:" & _albumArtist & ", artist:" & _artist & ", lyrics:" & _lyrics & ", persistent ID:" & _pid & "######")
+            end repeat
+            return output
+        on error
+            return ""
+        end try
+    end tell
+    `, a.appName, maxTracks)
+
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+
+    cmd := exec.CommandContext(ctx, "osascript", "-e", osa)
+
+    output, err := cmd.Output()
+    if err != nil {
+        if ctx.Err() == context.DeadlineExceeded {
+            return model.Playlist{}, fmt.Errorf("error getting current playlist: timed out after %s", 5*time.Second)
+        }
+        return model.Playlist{}, fmt.Errorf("error getting current playlist: %v", err)
+    }
+
+    if len(output) == 0 {
+        return model.Playlist{}, nil
+    }
+
+    trackStrList := strings.Split(string(output), "######")
+    if len(trackStrList) > 0 {
+        trackStrList = trackStrList[:len(trackStrList)-1]
+    }
+    playlist := model.Playlist{}
+    for _, trackStr := range trackStrList {
+        m := a.parseAppleRecord(trackStr)
+        if len(m) == 0 {
+            continue
+        }
+        playlist.Tracks = append(playlist.Tracks, a.appleTrackRecordMap2Track(m))
+    }
+
+    return playlist, nil
 }
 
 func (a *appleMusicBridge) GetPlayerPosition() (int, error) {
-	cmd := exec.Command("osascript", "-e", fmt.Sprintf(`
-		tell application "%s"
-			set playerPosition to player position
-		end tell
-		return playerPosition
-	`, a.appName))
+    cmd := exec.Command("osascript", "-e", fmt.Sprintf(`
+        tell application "%s"
+            try
+                set playerPosition to player position
+            on error
+                return "missing value"
+            end try
+        end tell
+        return playerPosition
+    `, a.appName))
 
-	output, err := cmd.Output()
-	if err != nil {
-		return 0, fmt.Errorf("error getting player position: %v", err)
-	}
+    output, err := cmd.Output()
+    if err != nil {
+        return 0, fmt.Errorf("error getting player position: %v", err)
+    }
 
-	position, err := strconv.ParseFloat(strings.TrimSpace(string(output)), 64)
-	if err != nil {
-		return 0, fmt.Errorf("error parsing player position: %v", err)
-	}
+    out := strings.TrimSpace(string(output))
+    if out == "missing value" || out == "" {
+        return 0, nil
+    }
 
-	return int(position), nil
+    position, err := strconv.ParseFloat(out, 64)
+    if err != nil {
+        return 0, fmt.Errorf("error parsing player position: %v", err)
+    }
+
+    return int(position), nil
 }
 
 // TODO: cache album img
 // TODO: check img exist
+func supportsKittyGraphics() bool {
+    // Explicit opt-in via env
+    if os.Getenv("LAM_KITTY") == "1" || os.Getenv("LAM_FORCE_KITTY") == "1" {
+        return true
+    }
+    term := strings.ToLower(os.Getenv("TERM"))
+    termProgram := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+    // Common indicators
+    if strings.Contains(term, "xterm-kitty") { // kitty terminal
+        return true
+    }
+    if strings.Contains(termProgram, "ghostty") { // Ghostty implements Kitty graphics
+        return true
+    }
+    if strings.Contains(termProgram, "warp") { // Warp implements Kitty graphics
+        return true
+    }
+    // Fallback heuristic: some terminals export KITTY_WINDOW_ID when compatible
+    if os.Getenv("KITTY_WINDOW_ID") != "" {
+        return true
+    }
+    return false
+}
+
+func kittyImageFromFile(filePath string, widthCells, heightCells int) (string, error) {
+    // Prefer chafa if available to generate proper Kitty image sequences.
+    if _, err := exec.LookPath("chafa"); err == nil {
+        // chafa will output the correct Kitty graphics escape sequences
+        // -f kitty: kitty graphics protocol
+        // -s WxH: size in terminal cells
+        cmd := exec.Command("chafa", "-f", "kitty", "-s", fmt.Sprintf("%dx%d", widthCells, heightCells), filePath)
+        var out bytes.Buffer
+        var stderr bytes.Buffer
+        cmd.Stdout = &out
+        cmd.Stderr = &stderr
+        if err := cmd.Run(); err == nil {
+            return out.String(), nil
+        }
+        // If chafa failed, fall through to ASCII fallback
+    }
+    return "", fmt.Errorf("kitty not available")
+}
+
 func (a *appleMusicBridge) GetCurrentAlbum(width, height int) (string, error) {
-	width *= 2
-	filePath := "/tmp/cover.jpg"
-	cmd := exec.Command("osascript", "-e", fmt.Sprintf(`
-		set tmpPath to POSIX file "%s"
-		tell application "%s"
-			set aTrack to current track
-			set ac to count of artworks of aTrack
-			if ac = 0 then return "No Artwork"
-			set artData to data of artwork 1 of aTrack
-		end tell
-		set outFile to open for access tmpPath with write permission
-		try
-			set eof outFile to 0
-			write artData to outFile
-		end try
-		close access outFile
-		return POSIX path of tmpPath
-		EOF
-	`, filePath, a.appName))
+    filePath := "/tmp/cover.jpg"
+    out, err := exec.Command("osascript", "-e", fmt.Sprintf(`
+        set tmpPath to POSIX file "%s"
+        tell application "%s"
+            if not (exists current track) then return "No Artwork"
+            set aTrack to current track
+            set ac to 0
+            try
+                set ac to count of artworks of aTrack
+            end try
+            if ac = 0 then return "No Artwork"
+            set artData to data of artwork 1 of aTrack
+        end tell
+        set outFile to open for access tmpPath with write permission
+        try
+            set eof outFile to 0
+            write artData to outFile
+        end try
+        close access outFile
+        return POSIX path of tmpPath
+    `, filePath, a.appName)).Output()
 
-	err := cmd.Run()
-	if err != nil {
-		spew.Fdump(a.dump, "Error getting current album artwork:", err)
-		return "", fmt.Errorf("error getting current album artwork: %v", err)
-	}
+    if err != nil {
+        spew.Fdump(a.dump, "Error getting current album artwork:", err)
+        return "", fmt.Errorf("error getting current album artwork: %v", err)
+    }
 
-	sizeOpt := imeji.WithResize(width, height)
-	text, err := imeji.FileString(
-		filePath,
-		sizeOpt,
-		imeji.WithTrueColor(), // 24-bit
-	)
-	if err != nil {
-		return "", fmt.Errorf("imeji: %w", err)
-	}
-	return text, nil
+    if strings.Contains(string(out), "No Artwork") {
+        return "No Artwork", nil
+    }
+
+    // If terminal supports Kitty graphics, try to render using Kitty protocol
+    if supportsKittyGraphics() {
+        if img, err := kittyImageFromFile(filePath, width, height); err == nil {
+            return img, nil
+        }
+    }
+
+    // Fallback to ANSI art in truecolor
+    asciiWidth := width * 2 // imeji expects wider width for aspect ratio in text mode
+    sizeOpt := imeji.WithResize(asciiWidth, height)
+    text, err := imeji.FileString(
+        filePath,
+        sizeOpt,
+        imeji.WithTrueColor(), // 24-bit
+    )
+    if err != nil {
+        return "", fmt.Errorf("imeji: %w", err)
+    }
+    return text, nil
 }

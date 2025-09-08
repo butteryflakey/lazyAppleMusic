@@ -14,6 +14,11 @@ type StyleMsg struct {
 
 }
 
+// UI-level messages
+// Fired after a short delay following a resize to debounce artwork regeneration.
+// Seq is used to ensure only the most recent scheduled debounce fires.
+type ResizeSettled struct{ Seq int }
+
 // Event for ation already been
 
 type EventTrackChanged struct{}
