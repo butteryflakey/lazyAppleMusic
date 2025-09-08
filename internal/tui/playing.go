@@ -14,7 +14,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-var playingDebug = true
+var playingDebug = false
 
 type PlayingTui interface {
 	tea.Model
@@ -34,14 +34,14 @@ type playingTui struct {
 }
 
 func newPlayingTui(dump io.Writer, bridge bridge.PlayerBridge) PlayingTui {
-	obj := &playingTui{
+obj := &playingTui{
 		dump:       dump,
 		appleMusic: bridge,
 		style: lipgloss.NewStyle().
 			Align(lipgloss.Center).
 			Border(lipgloss.RoundedBorder()),
 
-		playingTrackTimer: timer.NewWithInterval(0, time.Second),
+		playingTrackTimer: timer.NewWithInterval(0, 200*time.Millisecond),
 		track:             model.Track{},
 		albumImg:          "󰎃",
 	}
@@ -59,18 +59,53 @@ func (m *playingTui) Init() tea.Cmd {
 }
 
 func (m *playingTui) View() string {
-	viewStr := m.track.Name + " - " + m.track.Artist
+	// Track line
+	viewStr := m.track.Name + " — " + m.track.Artist
 	if m.track.Favorited {
-		viewStr += " (" + constant.Favorite + ") "
+		viewStr += " (" + constant.Favorite + ")"
 	} else {
-		viewStr += " (" + constant.Unfavorite + ") "
+		viewStr += " (" + constant.Unfavorite + ")"
 	}
-	viewStr += " " + m.playingTrackTimer.Timeout.Abs().String() + " / "
-	viewStr += m.track.Time
-	playPercentage := (m.track.Duration - m.playingTrackTimer.Timeout.Seconds()) * 100 / m.track.Duration
-	viewStr = m.style.Render(m.albumImg + "\n" + util.ProgressBarUi(int(playPercentage), int(float64(m.style.GetWidth())*0.8)) + "\n" + viewStr)
+	// Time/progress
+	total := int(m.track.Duration)
+	if total < 0 {
+		total = 0
+	}
+	remaining := int(m.playingTrackTimer.Timeout.Seconds())
+	if remaining < 0 {
+		remaining = 0
+	}
+	played := total - remaining
+	if played < 0 {
+		played = 0
+	}
+	percent := 0
+	if total > 0 {
+		percent = int(float64(played) * 100.0 / float64(total))
+		if percent > 100 {
+			percent = 100
+		}
+	}
+	progress := util.ProgressBarUi(percent, int(float64(m.style.GetWidth())*0.8))
+	timeStr := util.FormatClock(played) + " / " + util.FormatClock(total)
 
-	return viewStr
+	// Compose
+	if m.style.GetWidth() >= 60 {
+		// Split layout: album on left, info/progress on right
+		leftWidth := m.style.GetWidth() / 2
+		if leftWidth < 20 {
+			leftWidth = 20
+		}
+		rightWidth := m.style.GetWidth() - leftWidth
+		// limit progress width to right pane width minus some padding
+		progress = util.ProgressBarUi(percent, int(float64(rightWidth)*0.9))
+		right := viewStr + "\n" + progress + "\n" + timeStr
+		leftBox := lipgloss.NewStyle().Width(leftWidth).Align(lipgloss.Center).Render(m.albumImg)
+		rightBox := lipgloss.NewStyle().Width(rightWidth).Align(lipgloss.Left).Render(right)
+		return m.style.Render(lipgloss.JoinHorizontal(lipgloss.Top, leftBox, rightBox))
+	}
+	content := m.albumImg + "\n" + progress + "\n" + viewStr + "\n" + timeStr
+	return m.style.Render(content)
 }
 
 func (m *playingTui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -83,9 +118,9 @@ func (m *playingTui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.track = model.Track(msg)
 	case constant.EventUpdateCurrentAlbumImg:
 		m.albumImg = string(msg)
-	case constant.EventUpdatePlayerPosition:
+case constant.EventUpdatePlayerPosition:
 		pos := int(msg)
-		m.playingTrackTimer = timer.NewWithInterval(time.Duration(int(m.track.Duration)-pos)*time.Second, time.Second)
+		m.playingTrackTimer = timer.NewWithInterval(time.Duration(int(m.track.Duration)-pos)*time.Second, 200*time.Millisecond)
 		return m, m.playingTrackTimer.Init()
 	case constant.EventFavoriteTrackId:
 		if m.track.Id == string(msg) {

@@ -34,6 +34,9 @@ type PlayerBridge interface {
 	FavoriteCurrentTrack() tea.Cmd
 	FavoriteTrackByTrackId(id string) tea.Cmd
 
+	// runtime controls
+	ForceKitty(enabled bool)
+
 	GetPlayerPosition() (int, error)
 	GetCurrentAlbum(width, height int) (string, error)
 	GetCurrentTrack() (model.Track, error)
@@ -41,15 +44,16 @@ type PlayerBridge interface {
 	GetCurrentPlaylist() (model.Playlist, error)
 }
 type appleMusicBridge struct {
-	appName string
-	dump    io.Writer
+	appName       string
+	dump          io.Writer
+	kittyOverride *bool // nil=auto, true=force kitty, false=force ascii
 }
 
 func NewAppleMusicBridge(dump io.Writer) PlayerBridge {
-
 	return &appleMusicBridge{
-		appName: "Music",
-		dump:    dump,
+		appName:       "Music",
+		dump:          dump,
+		kittyOverride: nil,
 	}
 }
 
@@ -550,28 +554,43 @@ func (a *appleMusicBridge) GetPlayerPosition() (int, error) {
 
 // TODO: cache album img
 // TODO: check img exist
-func supportsKittyGraphics() bool {
-    // Explicit opt-in via env
-    if os.Getenv("LAM_KITTY") == "1" || os.Getenv("LAM_FORCE_KITTY") == "1" {
-        return true
-    }
-    term := strings.ToLower(os.Getenv("TERM"))
-    termProgram := strings.ToLower(os.Getenv("TERM_PROGRAM"))
-    // Common indicators
-    if strings.Contains(term, "xterm-kitty") { // kitty terminal
-        return true
-    }
-    if strings.Contains(termProgram, "ghostty") { // Ghostty implements Kitty graphics
-        return true
-    }
-    if strings.Contains(termProgram, "warp") { // Warp implements Kitty graphics
-        return true
-    }
-    // Fallback heuristic: some terminals export KITTY_WINDOW_ID when compatible
-    if os.Getenv("KITTY_WINDOW_ID") != "" {
-        return true
-    }
-    return false
+func (a *appleMusicBridge) ForceKitty(enabled bool) {
+	// Set runtime override
+	if enabled {
+		v := true
+		a.kittyOverride = &v
+	} else {
+		v := false
+		a.kittyOverride = &v
+	}
+}
+
+func supportsKittyGraphics(override *bool) bool {
+	// Runtime override first
+	if override != nil {
+		return *override
+	}
+	// Explicit opt-in via env
+	if os.Getenv("LAM_KITTY") == "1" || os.Getenv("LAM_FORCE_KITTY") == "1" {
+		return true
+	}
+	term := strings.ToLower(os.Getenv("TERM"))
+	termProgram := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	// Common indicators
+	if strings.Contains(term, "xterm-kitty") { // kitty terminal
+		return true
+	}
+	if strings.Contains(termProgram, "ghostty") { // Ghostty implements Kitty graphics
+		return true
+	}
+	if strings.Contains(termProgram, "warp") { // Warp implements Kitty graphics
+		return true
+	}
+	// Fallback heuristic: some terminals export KITTY_WINDOW_ID when compatible
+	if os.Getenv("KITTY_WINDOW_ID") != "" {
+		return true
+	}
+	return false
 }
 
 func kittyImageFromFile(filePath string, widthCells, heightCells int) (string, error) {
@@ -626,7 +645,7 @@ func (a *appleMusicBridge) GetCurrentAlbum(width, height int) (string, error) {
     }
 
     // If terminal supports Kitty graphics, try to render using Kitty protocol
-    if supportsKittyGraphics() {
+    if supportsKittyGraphics(a.kittyOverride) {
         if img, err := kittyImageFromFile(filePath, width, height); err == nil {
             return img, nil
         }

@@ -43,6 +43,7 @@ func newHelpTui(dump io.Writer) HelpTui {
 			"<esc>: clear filter, " +
 			"<: prev list, " +
 			">: next list, " +
+			"i: toggle image mode, " +
 			"r: refresh, " +
 			"q: quit",
 	}

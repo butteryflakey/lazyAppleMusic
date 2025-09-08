@@ -36,6 +36,9 @@ type topTui struct {
 }
 
 func InitialTopTui(dump io.Writer) topTui {
+	if dump == nil {
+		dump = io.Discard
+	}
 	globalDump = dump
 	appleMusic := bridge.NewAppleMusicBridge(dump)
 	m := topTui{
@@ -304,6 +307,12 @@ case tea.WindowSizeMsg:
 			case "r":
 				cmds := m.fetchData()
 				return m, tea.Batch(cmds...)
+			case "i":
+				// Toggle kitty
+				m.kittyEnabled = !m.kittyEnabled
+				m.appleMusic.ForceKitty(m.kittyEnabled)
+				m.helpTui = m.helpTui.(*helpTui).SetStatus(m.statusLine())
+				return m, util.ToTeaCmd(m.fetchCurrentAlbumImg)
 			case "f":
 				tt, cmd := m.tabTui.Update(msg)
 				m.tabTui, _ = tt.(TabTui)
